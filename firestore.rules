@@ -1,0 +1,382 @@
+rules_version = '2';
+// SPM ECO Management Platform — Firestore Security Rules
+// Web SDK only. No Firebase Admin SDK. No custom claims.
+// All authorization is derived from accessProfiles/{uid}.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================
+    // Helpers
+    // =========================================================
+    function signedIn()      { return request.auth != null; }
+    function uid()           { return request.auth.uid; }
+    function signInProvider(){ return request.auth.token.firebase.sign_in_provider; }
+    function authEmail()     { return request.auth.token.email; }
+
+    function profilePath(u)  { return /databases/$(database)/documents/accessProfiles/$(u); }
+    function profileExists() { return exists(profilePath(uid())); }
+    function currentProfile(){ return get(profilePath(uid())).data; }
+
+    function isActive() {
+      return signedIn() && profileExists() && currentProfile().status == 'active';
+    }
+    function myType() { return currentProfile().accountType; }
+    function myRole() { return currentProfile().role; }
+    function myCompanyIds() { return currentProfile().companyIds; }
+    function myBranchIds()  { return currentProfile().branchIds; }
+
+    // Platform role helpers
+    function isPlatformSuperAdmin() {
+      return isActive() && myType() == 'platform' && myRole() == 'platform_super_admin';
+    }
+    function isPlatformManager() {
+      return isActive() && myType() == 'platform'
+        && (myRole() == 'platform_super_admin' || myRole() == 'platform_admin');
+    }
+    function isPlatformStaff() {
+      return isActive() && myType() == 'platform' && (
+        myRole() == 'platform_super_admin' ||
+        myRole() == 'platform_admin' ||
+        myRole() == 'platform_support' ||
+        myRole() == 'platform_analytics_viewer'
+      );
+    }
+
+    // Mobile control role helpers
+    function isMobileControlUser() {
+      return isActive() && (
+        myType() == 'mobile_control' && (
+          myRole() == 'mobile_app_admin' ||
+          myRole() == 'mobile_content_editor' ||
+          myRole() == 'mobile_support'
+        )
+      );
+    }
+    function isMobileAppAdmin() {
+      return isActive() && myType() == 'mobile_control' && myRole() == 'mobile_app_admin';
+    }
+    function isMobileContentEditor() {
+      return isActive() && myType() == 'mobile_control' && myRole() == 'mobile_content_editor';
+    }
+
+    // Company role helpers
+    function isCompanyUser() {
+      return isActive() && myType() == 'company';
+    }
+    function isCompanyManager() {
+      return isCompanyUser() && (myRole() == 'company_owner' || myRole() == 'company_admin');
+    }
+    function hasCompany(companyId) {
+      return isCompanyUser() && (myCompanyIds().hasAny([companyId]));
+    }
+    function hasBranch(companyId, branchId) {
+      return hasCompany(companyId)
+        && (isCompanyManager() || myBranchIds().hasAny([branchId]));
+    }
+
+    // Bootstrap sentinel
+    function bootstrapDone() {
+      return exists(/databases/$(database)/documents/setupLocks/firstAdmin);
+    }
+
+    // Valid company role check (for invitation acceptance)
+    function isValidCompanyRole(role) {
+      return role == 'company_owner'
+        || role == 'company_admin'
+        || role == 'branch_manager'
+        || role == 'parking_operator'
+        || role == 'security_officer'
+        || role == 'finance_officer'
+        || role == 'report_viewer';
+    }
+
+    // =========================================================
+    // Custom validators for accessProfiles create
+    // =========================================================
+
+    // First-admin bootstrap: atomic with setupLocks/firstAdmin.
+    function isValidFirstAdminProfile(userId, data) {
+      return signedIn()
+        && uid() == userId
+        && !bootstrapDone()
+        && signInProvider() == 'password'
+        && data.uid == userId
+        && data.accountType == 'platform'
+        && data.role == 'platform_super_admin'
+        && data.status == 'active'
+        && data.authProvider == 'password'
+        && data.companyIds.size() == 0
+        && data.branchIds.size() == 0
+        && data.defaultCompanyId == null
+        && data.allowedModules == ['*']
+        && data.permissions == ['*']
+        && data.createdBy == uid()
+        && data.updatedBy == uid()
+        && getAfter(/databases/$(database)/documents/setupLocks/firstAdmin).data.locked == true
+        && getAfter(/databases/$(database)/documents/setupLocks/firstAdmin).data.adminUid == uid();
+    }
+
+    // Invitation acceptance: Google user, self, atomic with companyInvitations update.
+    function isValidInvitedCompanyProfile(userId, data) {
+      let invitationId = data.invitationId;
+      let invitation =
+        get(/databases/$(database)/documents/companyInvitations/$(invitationId)).data;
+      let invitationAfter =
+        getAfter(/databases/$(database)/documents/companyInvitations/$(invitationId)).data;
+      return signedIn()
+        && uid() == userId
+        && bootstrapDone()
+        && signInProvider() == 'google.com'
+        && data.uid == userId
+        && data.accountType == 'company'
+        && data.status == 'active'
+        && data.authProvider == 'google.com'
+        && data.createdBy == uid()
+        && invitationId is string
+        && invitation.status == 'pending'
+        && invitation.expiresAt > request.time
+        && invitation.email == authEmail()
+        && isValidCompanyRole(data.role)
+        && data.role == invitation.role
+        && data.defaultCompanyId == invitation.companyId
+        && data.companyIds == [invitation.companyId]
+        && data.branchIds == invitation.branchIds
+        && data.allowedModules == invitation.allowedModules
+        && data.permissions == invitation.permissions
+        && invitationAfter.status == 'accepted'
+        && invitationAfter.acceptedBy == request.auth.uid
+        && invitationAfter.acceptedAt == request.time;
+    }
+
+    // Admin-provisioned profiles.
+    function canPlatformCreateProfile(userId, data) {
+      return isPlatformSuperAdmin()
+        || (isPlatformManager() && data.role != 'platform_super_admin');
+    }
+
+    // One-time bootstrap: allow oshadhaperera500@gmail.com to self-provision
+    // as company_owner of SLTC (c71cf148-a65a-4535-8fd0-9d58d1ca19f6).
+    // Remove this after acceptance is complete.
+    function isBootstrapCompanyOwner(userId, data) {
+      return signedIn()
+        && uid() == userId
+        && signInProvider() == 'google.com'
+        && authEmail() == 'oshadhaperera500@gmail.com'
+        && data.uid == userId
+        && data.accountType == 'company'
+        && data.role == 'company_owner'
+        && data.status == 'active'
+        && data.authProvider == 'google.com'
+        && data.defaultCompanyId == 'c71cf148-a65a-4535-8fd0-9d58d1ca19f6'
+        && data.companyIds == ['c71cf148-a65a-4535-8fd0-9d58d1ca19f6']
+        && data.branchIds.size() == 0
+        && data.createdBy == uid()
+        && data.updatedBy == uid();
+    }
+
+    // One-time bootstrap: allow a predefined email/password account to self-provision
+    // as a Mobile App Control Center admin. Remove after acceptance is complete.
+    function isBootstrapMobileAdmin(userId, data) {
+      return signedIn()
+        && uid() == userId
+        && signInProvider() == 'password'
+        && authEmail() == 'mobileadmin@spmeco.app'
+        && data.uid == userId
+        && data.accountType == 'mobile_control'
+        && data.role == 'mobile_app_admin'
+        && data.status == 'active'
+        && data.authProvider == 'password'
+        && data.companyIds.size() == 0
+        && data.branchIds.size() == 0
+        && data.defaultCompanyId == null
+        && data.createdBy == uid()
+        && data.updatedBy == uid();
+    }
+
+
+
+    // =========================================================
+    // setupLocks — first-admin sentinel (permanent)
+    // =========================================================
+    match /setupLocks/{lockId} {
+      allow get:  if signedIn();
+      allow list: if isPlatformStaff();
+
+      allow create: if signedIn()
+        && lockId == 'firstAdmin'
+        && !bootstrapDone()
+        && signInProvider() == 'password'
+        && request.resource.data.locked == true
+        && request.resource.data.adminUid == uid()
+        && request.resource.data.createdAt == request.time
+        && getAfter(profilePath(uid())).data.uid == uid()
+        && getAfter(profilePath(uid())).data.accountType == 'platform'
+        && getAfter(profilePath(uid())).data.role == 'platform_super_admin'
+        && getAfter(profilePath(uid())).data.status == 'active';
+
+      allow update, delete: if false;
+    }
+
+    // =========================================================
+    // accessProfiles
+    // =========================================================
+    match /accessProfiles/{userId} {
+
+      allow get: if signedIn() && (
+        uid() == userId ||
+        isPlatformStaff() ||
+        (
+          isCompanyManager()
+          && exists(/databases/$(database)/documents/accessProfiles/$(userId))
+          && get(/databases/$(database)/documents/accessProfiles/$(userId)).data.accountType == 'company'
+          && get(/databases/$(database)/documents/accessProfiles/$(userId)).data.companyIds.hasAny(myCompanyIds())
+        )
+      );
+
+      // Platform staff may list all. Company managers may list only company
+      // profiles whose companyIds overlap their own.
+      allow list: if isPlatformStaff()
+        || (
+          isCompanyManager()
+          && resource.data.accountType == 'company'
+          && resource.data.companyIds.hasAny(myCompanyIds())
+        );
+
+      // Consolidated create: first-admin OR invitation acceptance OR platform-provisioned OR bootstrap owner OR bootstrap mobile admin.
+      allow create: if isValidFirstAdminProfile(userId, request.resource.data)
+        || (
+          'invitationId' in request.resource.data
+          && isValidInvitedCompanyProfile(userId, request.resource.data)
+        )
+        || canPlatformCreateProfile(userId, request.resource.data)
+        || isBootstrapCompanyOwner(userId, request.resource.data)
+        || isBootstrapMobileAdmin(userId, request.resource.data);
+
+
+
+      // Self-service (whitelisted fields).
+      allow update: if signedIn() && uid() == userId
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['displayName', 'photoURL', 'lastLoginAt', 'lastLoginProvider', 'updatedAt', 'updatedBy']);
+
+      // Platform admin management.
+      allow update: if isPlatformSuperAdmin();
+      allow update: if isPlatformManager()
+        && resource.data.role != 'platform_super_admin'
+        && request.resource.data.role != 'platform_super_admin';
+
+      allow delete: if false;
+    }
+
+    // =========================================================
+    // companies
+    // =========================================================
+    match /companies/{companyId} {
+      allow get:  if isPlatformStaff() || hasCompany(companyId);
+      allow list: if isPlatformStaff();
+
+      allow create: if isPlatformSuperAdmin();
+      allow delete: if isPlatformSuperAdmin();
+
+      allow update: if isPlatformManager();
+      allow update: if hasCompany(companyId) && isCompanyManager()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName', 'contactEmail', 'contactPhone', 'address',
+          'timezone', 'currency', 'branding', 'operationalSettings',
+          'updatedAt', 'updatedBy'
+        ]);
+
+      match /branches/{branchId} {
+        allow get:  if isPlatformStaff() || hasBranch(companyId, branchId);
+        allow list: if isPlatformStaff() || hasCompany(companyId);
+        allow create, update, delete: if isPlatformManager() ||
+          (hasCompany(companyId) && isCompanyManager());
+      }
+
+      match /mobileAppSettings/{docId} {
+        allow read:  if isPlatformStaff() || hasCompany(companyId);
+        allow write: if isPlatformManager() ||
+          (hasCompany(companyId) && isCompanyManager());
+      }
+      match /mobileAppContent/{docId} {
+        allow read:  if isPlatformStaff() || hasCompany(companyId);
+        allow write: if isPlatformManager() ||
+          (hasCompany(companyId) && isCompanyManager());
+      }
+    }
+
+    // =========================================================
+    // companyInvitations
+    // =========================================================
+    match /companyInvitations/{invitationId} {
+      allow read, list: if isPlatformStaff() ||
+        (isCompanyManager() && resource.data.companyId in myCompanyIds());
+
+      allow get: if signedIn() && resource.data.email == authEmail();
+
+      allow create: if isPlatformManager();
+      allow create: if isCompanyManager()
+        && request.resource.data.companyId in myCompanyIds();
+
+      allow update: if isPlatformManager();
+      allow update: if isCompanyManager() && resource.data.companyId in myCompanyIds();
+      allow update: if signedIn()
+        && signInProvider() == 'google.com'
+        && resource.data.status == 'pending'
+        && resource.data.email == authEmail()
+        && resource.data.expiresAt > request.time
+        && request.resource.data.status == 'accepted'
+        && request.resource.data.acceptedBy == uid()
+        && request.resource.data.acceptedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status', 'acceptedBy', 'acceptedAt', 'updatedBy', 'updatedAt'])
+        && getAfter(profilePath(uid())).data.invitationId == invitationId;
+
+      allow delete: if isPlatformManager();
+    }
+
+    // =========================================================
+    // Platform-wide mobile app settings/content/notifications
+    // =========================================================
+    match /mobileAppSettings/{docId} {
+      allow read:  if isPlatformStaff() || isMobileControlUser();
+      allow write: if isPlatformManager() || isMobileAppAdmin();
+    }
+    match /mobileAppContent/{docId} {
+      allow read:  if isPlatformStaff() || isMobileControlUser();
+      allow write: if isPlatformManager() || isMobileAppAdmin() || isMobileContentEditor();
+    }
+    match /notifications/{docId} {
+      allow read:  if isPlatformStaff() || isMobileControlUser()
+        || (isCompanyUser() && resource.data.companyId in myCompanyIds());
+      allow write: if isPlatformManager() || isMobileAppAdmin();
+    }
+
+    // =========================================================
+    // auditLogs — append only
+    // =========================================================
+    match /auditLogs/{logId} {
+      allow get:  if isPlatformStaff()
+        || (isCompanyManager() && resource.data.companyId in myCompanyIds());
+      allow list: if isPlatformStaff()
+        || (isCompanyManager() && resource.data.companyId in myCompanyIds());
+
+      allow create: if signedIn() && isActive()
+        && request.resource.data.actorUid == uid()
+        && request.resource.data.createdAt == request.time
+        && (
+          request.resource.data.companyId == null ||
+          request.resource.data.companyId in myCompanyIds() ||
+          isPlatformStaff()
+        );
+      allow update, delete: if false;
+    }
+
+    // =========================================================
+    // Default deny
+    // =========================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
